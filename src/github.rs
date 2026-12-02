@@ -106,6 +106,90 @@ impl GithubClient {
     }
 }
 
+/// How many times a request is retried after a transient failure (HTTP 5xx
+/// or a transport error), on top of the first attempt.
+const MAX_RETRIES: u32 = 2;
+/// Delay before the first retry; doubled before each following one.
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+
+/// Outcome of a single failed attempt.
+enum Failure {
+    /// Possibly transient: worth another attempt.
+    Transient(Error),
+    /// Retrying cannot help.
+    Permanent(Error),
+}
+
+/// Runs `attempt` until it succeeds, fails permanently, or `MAX_RETRIES`
+/// retries are exhausted, sleeping with exponential backoff between attempts.
+fn with_retries<T>(
+    mut attempt: impl FnMut() -> std::result::Result<T, Failure>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T> {
+    let mut retries = 0;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(Failure::Transient(error)) if retries < MAX_RETRIES => {
+                let delay = RETRY_BASE_DELAY * 2u32.pow(retries);
+                retries += 1;
+                eprintln!(
+                    "forge-sync: github: {error}; retrying in {}s ({retries}/{MAX_RETRIES})",
+                    delay.as_secs()
+                );
+                sleep(delay);
+            }
+            Err(Failure::Transient(error) | Failure::Permanent(error)) => return Err(error),
+        }
+    }
+}
+
+impl GithubClient {
+    fn get_once(&mut self, url: &str) -> std::result::Result<Value, Failure> {
+        if self
+            .rate_limit
+            .remaining
+            .is_some_and(|remaining| remaining <= 2)
+        {
+            return Err(Failure::Permanent(Error::RateLimited(
+                self.rate_limit.remaining.unwrap_or(0),
+            )));
+        }
+        let response = self.client.request(Method::GET, url).send().map_err(|_| {
+            Failure::Transient(Error::Remote("GitHub HTTPS request failed".to_owned()))
+        })?;
+        self.requests += 1;
+        self.update_rate(response.headers());
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED && self.authenticated {
+            return Err(Failure::Permanent(Error::Remote(format!(
+                "GitHub rejected the token in {TOKEN_ENV} (HTTP 401)"
+            ))));
+        }
+        if status.is_redirection() {
+            return Err(Failure::Permanent(Error::Remote(
+                "GitHub redirect refused".to_owned(),
+            )));
+        }
+        if status == StatusCode::FORBIDDEN && self.rate_limit.remaining == Some(0) {
+            return Err(Failure::Permanent(Error::RateLimited(0)));
+        }
+        if !status.is_success() {
+            let error = Error::Remote(format!("GitHub returned HTTP {}", status.as_u16()));
+            return Err(if status.is_server_error() {
+                Failure::Transient(error)
+            } else {
+                Failure::Permanent(error)
+            });
+        }
+        response.json().map_err(|_| {
+            Failure::Permanent(Error::Json {
+                context: "GitHub response".to_owned(),
+            })
+        })
+    }
+}
+
 impl GithubApi for GithubClient {
     fn get(&mut self, endpoint: &str) -> Result<Value> {
         if !endpoint.starts_with('/') || endpoint.starts_with("//") || endpoint.contains("://") {
@@ -113,41 +197,8 @@ impl GithubApi for GithubClient {
                 "refused invalid internally generated GitHub endpoint".to_owned(),
             ));
         }
-        if self
-            .rate_limit
-            .remaining
-            .is_some_and(|remaining| remaining <= 2)
-        {
-            return Err(Error::RateLimited(self.rate_limit.remaining.unwrap_or(0)));
-        }
         let url = format!("https://{HOST}{endpoint}");
-        let response = self
-            .client
-            .request(Method::GET, url)
-            .send()
-            .map_err(|_| Error::Remote("GitHub HTTPS request failed".to_owned()))?;
-        self.requests += 1;
-        self.update_rate(response.headers());
-        if response.status() == StatusCode::UNAUTHORIZED && self.authenticated {
-            return Err(Error::Remote(format!(
-                "GitHub rejected the token in {TOKEN_ENV} (HTTP 401)"
-            )));
-        }
-        if response.status().is_redirection() {
-            return Err(Error::Remote("GitHub redirect refused".to_owned()));
-        }
-        if response.status() == StatusCode::FORBIDDEN && self.rate_limit.remaining == Some(0) {
-            return Err(Error::RateLimited(0));
-        }
-        if !response.status().is_success() {
-            return Err(Error::Remote(format!(
-                "GitHub returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        response.json().map_err(|_| Error::Json {
-            context: "GitHub response".to_owned(),
-        })
+        with_retries(|| self.get_once(&url), std::thread::sleep)
     }
 
     fn prime_rate_limit(&mut self) -> Result<()> {
@@ -210,6 +261,53 @@ mod tests {
             .unwrap()
             .authenticated());
         assert!(GithubClient::with_token(Some("bad\ntoken")).is_err());
+    }
+
+    #[test]
+    fn transient_failures_are_retried_with_backoff() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = with_retries(
+            || {
+                attempts += 1;
+                if attempts <= MAX_RETRIES {
+                    Err(Failure::Transient(Error::Remote("HTTP 500".to_owned())))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            |delay| delays.push(delay),
+        );
+        assert_eq!(result.unwrap(), MAX_RETRIES + 1);
+        assert_eq!(delays, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    fn transient_failures_give_up_after_max_retries() {
+        let mut attempts = 0;
+        let result: Result<()> = with_retries(
+            || {
+                attempts += 1;
+                Err(Failure::Transient(Error::Remote("HTTP 500".to_owned())))
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(Error::Remote(_))));
+        assert_eq!(attempts, MAX_RETRIES + 1);
+    }
+
+    #[test]
+    fn permanent_failures_are_not_retried() {
+        let mut attempts = 0;
+        let result: Result<()> = with_retries(
+            || {
+                attempts += 1;
+                Err(Failure::Permanent(Error::RemoteNotFound))
+            },
+            |_| panic!("must not sleep"),
+        );
+        assert!(matches!(result, Err(Error::RemoteNotFound)));
+        assert_eq!(attempts, 1);
     }
 
     #[test]
