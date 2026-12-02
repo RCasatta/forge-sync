@@ -9,6 +9,9 @@ fn run() -> forge_sync::Result<()> {
     match command {
         Command::Github { repository, output } => {
             let mut client = GithubClient::new()?;
+            if client.authenticated() {
+                eprintln!("forge-sync: github: using the token in GITHUB_TOKEN");
+            }
             forge_sync::sync::github(&repository, &output, &mut client)
         }
         Command::Gitlab {

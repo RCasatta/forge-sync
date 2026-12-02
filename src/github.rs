@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
@@ -11,6 +11,10 @@ use crate::{Error, Result};
 const HOST: &str = "api.github.com";
 const ACCEPT_VALUE: &str = "application/vnd.github+json";
 const API_VERSION: &str = "2022-11-28";
+/// Environment variable holding an optional GitHub token. When set and
+/// non-empty, it is sent as a bearer token to raise the rate limit from the
+/// anonymous 60 to the authenticated 5,000 requests per hour.
+pub const TOKEN_ENV: &str = "GITHUB_TOKEN";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestPolicy {
@@ -21,11 +25,11 @@ pub struct RequestPolicy {
     pub proxies: bool,
 }
 
-pub fn request_policy() -> RequestPolicy {
+pub fn request_policy(authorization: bool) -> RequestPolicy {
     RequestPolicy {
         method: "GET",
         host: HOST,
-        authorization: false,
+        authorization,
         redirects: false,
         proxies: false,
     }
@@ -42,12 +46,23 @@ pub trait GithubApi {
 
 pub struct GithubClient {
     client: Client,
+    authenticated: bool,
     rate_limit: RateLimit,
     requests: u64,
 }
 
 impl GithubClient {
+    /// Builds a client authenticated with `GITHUB_TOKEN` when it is set and
+    /// non-empty, anonymous otherwise.
     pub fn new() -> Result<Self> {
+        let token = std::env::var(TOKEN_ENV)
+            .ok()
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        Self::with_token(token.as_deref())
+    }
+
+    pub fn with_token(token: Option<&str>) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_VALUE));
         headers.insert(USER_AGENT, HeaderValue::from_static("forge-sync/0.1"));
@@ -55,6 +70,12 @@ impl GithubClient {
             "x-github-api-version",
             HeaderValue::from_static(API_VERSION),
         );
+        if let Some(token) = token {
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| Error::Usage(format!("{TOKEN_ENV} is not a valid header value")))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
         let client = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
@@ -65,9 +86,14 @@ impl GithubClient {
             .map_err(|_| Error::Remote("could not initialize GitHub HTTPS client".to_owned()))?;
         Ok(Self {
             client,
+            authenticated: token.is_some(),
             rate_limit: RateLimit::default(),
             requests: 0,
         })
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.authenticated
     }
 
     fn update_rate(&mut self, headers: &HeaderMap) {
@@ -102,6 +128,11 @@ impl GithubApi for GithubClient {
             .map_err(|_| Error::Remote("GitHub HTTPS request failed".to_owned()))?;
         self.requests += 1;
         self.update_rate(response.headers());
+        if response.status() == StatusCode::UNAUTHORIZED && self.authenticated {
+            return Err(Error::Remote(format!(
+                "GitHub rejected the token in {TOKEN_ENV} (HTTP 401)"
+            )));
+        }
         if response.status().is_redirection() {
             return Err(Error::Remote("GitHub redirect refused".to_owned()));
         }
@@ -169,20 +200,31 @@ mod tests {
     fn client_builds() {
         // Building the rustls client loads the platform trust store; this
         // must succeed without network access.
-        assert!(GithubClient::new().is_ok());
+        assert!(GithubClient::with_token(None).is_ok());
     }
 
     #[test]
-    fn policy_is_fixed_read_only_and_anonymous() {
-        assert_eq!(
-            request_policy(),
-            RequestPolicy {
-                method: "GET",
-                host: "api.github.com",
-                authorization: false,
-                redirects: false,
-                proxies: false,
-            }
-        );
+    fn token_is_optional() {
+        assert!(!GithubClient::with_token(None).unwrap().authenticated());
+        assert!(GithubClient::with_token(Some("ghp_example"))
+            .unwrap()
+            .authenticated());
+        assert!(GithubClient::with_token(Some("bad\ntoken")).is_err());
+    }
+
+    #[test]
+    fn policy_is_fixed_read_only() {
+        for authorization in [false, true] {
+            assert_eq!(
+                request_policy(authorization),
+                RequestPolicy {
+                    method: "GET",
+                    host: "api.github.com",
+                    authorization,
+                    redirects: false,
+                    proxies: false,
+                }
+            );
+        }
     }
 }

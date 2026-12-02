@@ -1,7 +1,12 @@
 # forge-sync
 
 `forge-sync` incrementally mirrors the raw issue and code-review metadata used
-for local project briefings. GitHub access is anonymous, HTTPS-only and GET-only.
+for local project briefings. GitHub access is HTTPS-only and GET-only, and
+anonymous unless `GITHUB_TOKEN` is set: a non-empty `GITHUB_TOKEN` is sent as a
+bearer token to `api.github.com` only (redirects and proxies are refused),
+raising the rate limit from 60 to 5,000 requests per hour. A fine-grained token
+with read-only access to public repositories and no permissions is enough for
+public repositories.
 Private GitLab access is performed by the immutable Nix-provided `glab api`
 executable using the user's existing login.
 
@@ -62,8 +67,9 @@ Once the snapshot is complete and no reconciliation is pending, later runs
 backfill that history: they list closed items newest created first and fetch
 the missing detail bundles, saving progress in `github-backfill.json`. The
 backfill uses only spare rate-limit budget. It stops while half of the window
-(30 of the anonymous 60 requests) is still left, because repositories synced
-from the same address share the window and the next hourly run may start
+(30 of the anonymous 60 requests, 2,500 of the authenticated 5,000) is still
+left, because repositories synced from the same address or token share the
+window and the next hourly run may start
 before it resets. A failed bundle is recorded and skipped, the backfill pauses
 until the next run, and the snapshot stays complete. Once finished, the
 backfill costs no requests. `status` reports its progress.
