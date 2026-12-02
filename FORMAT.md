@@ -95,8 +95,9 @@ the raw files referenced by `raw_paths`.
 - `README-PRIVATE.txt`: warning that the cache may contain private material.
 - `.forge-sync.lock`: synchronization lock; consumers must ignore it.
 
-Files such as `github-bootstrap.json`, `github-delta.json`, and
-`github-reconciliation.json` are resumable internal progress. They are not
+Files such as `github-bootstrap.json`, `github-delta.json`,
+`github-reconciliation.json`, and `github-backfill.json` are resumable internal
+progress. They are not
 complete snapshots and must not be used as briefing evidence. They are not
 deleted after completion and contain copies of raw provider items.
 
@@ -142,6 +143,15 @@ pulls/<number>/
   check-runs.json
   sync-meta.json
 ```
+
+Items that were already closed or merged when the cache was created get
+detail bundles through a gradual history backfill. These bundles are not listed
+in `index.json`, which covers only open and changed items, so enumerate
+`issues/` and `pulls/` to find them. Until `forge-sync status` reports
+`history backfill complete`, closed history may be incomplete. A bundle that
+failed to download stays missing until the backfill is restarted by deleting
+`github-backfill.json`. A restart re-lists the closed items, but bundles that
+are already stored cost no requests.
 
 GitHub `kind` values are `issue` and `pull`. GitHub Discussions are absent
 because they require authenticated GraphQL; this is recorded in

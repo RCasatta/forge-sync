@@ -57,6 +57,17 @@ a provider timestamp marker (`sync-meta.json`) written last, so interrupted
 bundles are safely retried while completed bundles are reused. Rate exhaustion
 leaves the manifest `partial` and GitHub stops with two requests remaining.
 
+The first GitHub synchronization does not fetch items that are already closed.
+Once the snapshot is complete and no reconciliation is pending, later runs
+backfill that history: they list closed items newest created first and fetch
+the missing detail bundles, saving progress in `github-backfill.json`. The
+backfill uses only spare rate-limit budget. It stops while half of the window
+(30 of the anonymous 60 requests) is still left, because repositories synced
+from the same address share the window and the next hourly run may start
+before it resets. A failed bundle is recorded and skipped, the backfill pauses
+until the next run, and the snapshot stays complete. Once finished, the
+backfill costs no requests. `status` reports its progress.
+
 Open items are fully reconciled every seven days to catch discussion activity
 which does not update its parent. On GitHub, reconciliation has its own
 persistent page and item progress in `github-reconciliation.json`. A successful

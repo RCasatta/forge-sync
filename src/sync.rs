@@ -187,6 +187,31 @@ struct GithubReconciliation {
     completed: BTreeSet<u64>,
 }
 
+/// Resumable progress of the one-time closed-item history backfill.
+#[derive(Debug, Serialize, Deserialize)]
+struct GithubBackfill {
+    schema_version: u32,
+    repository: String,
+    started_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+    next_page: u64,
+    reached_end: bool,
+    /// Unprocessed items of the last listed page, in listing order.
+    pending: Vec<Value>,
+    /// Items processed so far, including ones whose bundle was already stored.
+    completed: u64,
+    /// Items whose bundle could not be fetched; they are not retried.
+    failed: BTreeSet<u64>,
+}
+
+/// Fraction of the rate-limit window the backfill never spends. The window is
+/// shared by every repository synchronized from the same address, and the next
+/// hourly run may start before it resets.
+const BACKFILL_RESERVE_DIVISOR: u32 = 2;
+/// Upper estimate of the requests needed for one bundle (a pull request with
+/// single-page collections takes seven).
+const BACKFILL_ITEM_REQUESTS: u32 = 8;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct GithubDelta {
     schema_version: u32,
@@ -199,7 +224,14 @@ struct GithubDelta {
 }
 
 fn github_bundle_current(store: &Store, item: &Value) -> bool {
-    let Some(id) = number(item) else { return false };
+    github_bundle_updated_at(store, item)
+        .is_some_and(|stored| stored.as_deref() == updated_at(item))
+}
+
+/// `None` when the stored bundle is incomplete; otherwise the `updated_at`
+/// recorded in its `sync-meta.json`.
+fn github_bundle_updated_at(store: &Store, item: &Value) -> Option<Option<String>> {
+    let id = number(item)?;
     let (directory, files): (&str, &[&str]) = if item.get("pull_request").is_some() {
         (
             "pulls",
@@ -221,18 +253,34 @@ fn github_bundle_current(store: &Store, item: &Value) -> bool {
         .iter()
         .any(|file| !store.exists(format!("{directory}/{id}/{file}.json")))
     {
-        return false;
+        return None;
     }
-    store
-        .read_json::<Value>(format!("{directory}/{id}/sync-meta.json"))
-        .ok()
-        .flatten()
-        .and_then(|meta| {
-            meta.get("updated_at")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        == updated_at(item).map(str::to_owned)
+    Some(
+        store
+            .read_json::<Value>(format!("{directory}/{id}/sync-meta.json"))
+            .ok()
+            .flatten()
+            .and_then(|meta| {
+                meta.get("updated_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+    )
+}
+
+/// Whether a stored bundle is at least as new as `item`. A backfill page may be
+/// listed hours before its items are processed; meanwhile the incremental scan
+/// may already have stored a newer bundle, which must not be fetched again.
+fn github_bundle_at_least(store: &Store, item: &Value) -> bool {
+    let parse = |stamp: &str| DateTime::parse_from_rfc3339(stamp).ok();
+    let stored = github_bundle_updated_at(store, item).flatten();
+    match (
+        stored.as_deref().and_then(parse),
+        updated_at(item).and_then(parse),
+    ) {
+        (Some(stored), Some(listed)) => stored >= listed,
+        _ => false,
+    }
 }
 
 fn github_refresh_item<A: GithubApi>(
@@ -484,6 +532,13 @@ fn github_incremental<A: GithubApi>(
             Err(error) => return Err(error),
         }
     }
+    // History is optional evidence: its failures must not invalidate the
+    // fresh snapshot, so they are only reported.
+    if !manifest.reconciliation_in_progress {
+        if let Err(error) = github_backfill(repository, repo, store, api, manifest) {
+            eprintln!("forge-sync: github: {repository}: history backfill stopped: {error}");
+        }
+    }
     // A multi-window delta may have been moving while its pages were traversed.
     // Advancing only to its initial start makes the next run catch that movement.
     manifest.cursor.next_safe = Some(delta_started);
@@ -645,6 +700,129 @@ fn github_reconcile<A: GithubApi>(
     publish_github(store, &progress.items, changed, manifest)?;
     manifest.last_reconciliation_at = Some(Utc::now());
     manifest.reconciliation_in_progress = false;
+    Ok(())
+}
+
+/// Whether `requests` more can be spent without touching the reserved part of
+/// the rate-limit window. An unknown rate limit spends nothing.
+fn backfill_budget_allows<A: GithubApi>(api: &A, requests: u32) -> bool {
+    let rate = api.rate_limit();
+    match (rate.remaining, rate.limit) {
+        (Some(remaining), Some(limit)) => remaining >= limit / BACKFILL_RESERVE_DIVISOR + requests,
+        _ => false,
+    }
+}
+
+/// Fetches bundles for items that were already closed before the first
+/// synchronization, newest first, using only spare rate-limit budget. Items
+/// closed later are covered by the incremental scan.
+///
+/// Listing pages are numbered and may shift between runs. An item inserted
+/// ahead of the saved page (a new closure) only causes a repeated item, which
+/// is skipped for free; an item removed ahead of it (a reopening) can cause one
+/// unchanged closed item to be missed.
+fn github_backfill<A: GithubApi>(
+    repository: &str,
+    repo: &str,
+    store: &Store,
+    api: &mut A,
+    manifest: &mut Manifest,
+) -> Result<()> {
+    let mut progress: GithubBackfill = match store.read_json("github-backfill.json")? {
+        Some(progress) => progress,
+        None => GithubBackfill {
+            schema_version: 1,
+            repository: repository.to_owned(),
+            started_at: manifest.started_at,
+            finished_at: None,
+            next_page: 1,
+            reached_end: false,
+            pending: Vec::new(),
+            completed: 0,
+            failed: BTreeSet::new(),
+        },
+    };
+    if progress.schema_version != 1 || progress.repository != repository {
+        return Err(Error::Inconsistent(
+            "GitHub backfill state does not match command".to_owned(),
+        ));
+    }
+    if progress.finished_at.is_some() {
+        return Ok(());
+    }
+    eprintln!(
+        "forge-sync: github: {repository}: history backfill at page {}, {} items completed",
+        progress.next_page, progress.completed
+    );
+    loop {
+        let Some(item) = progress.pending.first().cloned() else {
+            if progress.reached_end {
+                progress.finished_at = Some(Utc::now());
+                store.atomic_write_json("github-backfill.json", &progress)?;
+                eprintln!(
+                    "forge-sync: github: {repository}: history backfill complete, {} items, {} failed",
+                    progress.completed,
+                    progress.failed.len()
+                );
+                return Ok(());
+            }
+            if !backfill_budget_allows(api, 1) {
+                break;
+            }
+            let value = api.get(&format!(
+                "/repos/{repo}/issues?state=closed&sort=created&direction=desc&per_page=100&page={}",
+                progress.next_page
+            ))?;
+            manifest.pages_completed += 1;
+            let page = value.as_array().ok_or_else(|| Error::Json {
+                context: "GitHub backfill closed-item page".to_owned(),
+            })?;
+            eprintln!(
+                "forge-sync: github: {repository}: history backfill page {} found {} items",
+                progress.next_page,
+                page.len()
+            );
+            progress.pending = page.clone();
+            progress.next_page += 1;
+            progress.reached_end = page.len() < 100;
+            store.atomic_write_json("github-backfill.json", &progress)?;
+            continue;
+        };
+        // Already stored bundles are skipped without persisting progress:
+        // redoing a skip after an interruption costs no requests.
+        let fetch = !github_bundle_at_least(store, &item);
+        if fetch {
+            if !backfill_budget_allows(api, BACKFILL_ITEM_REQUESTS) {
+                break;
+            }
+            if let Err(error) = github_refresh_item(repo, store, api, manifest, &item, false) {
+                if matches!(error, Error::RateLimited(_)) {
+                    return Err(error);
+                }
+                // Record the item and stop this run: a permanent failure must
+                // not block the backfill, and a transient one (e.g. a network
+                // outage) must not mark many items as failed.
+                let id = number(&item).unwrap_or_default();
+                eprintln!(
+                    "forge-sync: github: {repository}: history backfill skipped #{id}: {error}"
+                );
+                progress.failed.insert(id);
+                progress.pending.remove(0);
+                store.atomic_write_json("github-backfill.json", &progress)?;
+                return Ok(());
+            }
+        }
+        progress.pending.remove(0);
+        progress.completed += 1;
+        if fetch {
+            store.atomic_write_json("github-backfill.json", &progress)?;
+        }
+    }
+    store.atomic_write_json("github-backfill.json", &progress)?;
+    eprintln!(
+        "forge-sync: github: {repository}: history backfill paused at {} items completed to keep rate-limit reserve",
+        progress.completed
+    );
     Ok(())
 }
 
@@ -1027,8 +1205,26 @@ pub fn status(output: &Path) -> Result<String> {
     let completed = manifest
         .last_complete_at
         .ok_or_else(|| Error::Inconsistent("last complete timestamp is missing".to_owned()))?;
+    let backfill = if manifest.provider == "github" {
+        let progress: Option<GithubBackfill> = store.read_json("github-backfill.json")?;
+        match progress {
+            None => "; history backfill not started".to_owned(),
+            Some(progress) => format!(
+                "; history backfill {} ({} items, {} failed)",
+                if progress.finished_at.is_some() {
+                    "complete"
+                } else {
+                    "in progress"
+                },
+                progress.completed,
+                progress.failed.len()
+            ),
+        }
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{} {}: complete at {}; {} open issues, {} open reviews; cursor {}; reconciliation {}",
+        "{} {}: complete at {}; {} open issues, {} open reviews; cursor {}; reconciliation {}{backfill}",
         manifest.provider,
         manifest.identity,
         completed.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -1235,15 +1431,184 @@ mod tests {
         github("owner/repo", temp.path(), &mut initial).unwrap();
 
         let mut incremental = FakeGithub {
-            responses: VecDeque::from(vec![Value::Array(vec![])]),
+            responses: VecDeque::from(vec![Value::Array(vec![]), Value::Array(vec![])]),
             requests: 0,
             endpoints: Vec::new(),
         };
         github("owner/repo", temp.path(), &mut incremental).unwrap();
-        assert_eq!(incremental.endpoints.len(), 1);
+        assert_eq!(incremental.endpoints.len(), 2);
         assert!(incremental.endpoints[0].contains("state=all"));
         assert!(incremental.endpoints[0].contains("since="));
-        assert!(!incremental.endpoints[0].contains("state=open"));
+        assert!(incremental.endpoints[1].contains("state=closed"));
+        assert!(!incremental
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.contains("state=open")));
+    }
+
+    fn bootstrapped_cache() -> tempfile::TempDir {
+        let issue = serde_json::json!({"id": 1, "number": 1, "title":"i", "state":"open", "updated_at":"2025-01-01T00:00:00Z"});
+        let temp = private_tempdir();
+        let mut initial = FakeGithub {
+            responses: VecDeque::from(vec![
+                Value::Array(vec![issue.clone()]),
+                issue,
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+            ]),
+            requests: 0,
+            endpoints: Vec::new(),
+        };
+        github("owner/repo", temp.path(), &mut initial).unwrap();
+        temp
+    }
+
+    fn closed_issue(id: u64) -> Value {
+        serde_json::json!({
+            "id": id, "number": id, "title": format!("closed {id}"),
+            "state": "closed", "updated_at": "2024-01-01T00:00:00Z"
+        })
+    }
+
+    #[test]
+    fn backfill_fetches_missing_closed_bundles_once() {
+        let temp = bootstrapped_cache();
+        let store = Store::open_existing(temp.path().to_owned()).unwrap();
+        // #3 is already stored (e.g. by the incremental scan) with a newer stamp.
+        for file in ["issue", "comments", "events"] {
+            store
+                .atomic_write_json(format!("issues/3/{file}.json"), &Value::Null)
+                .unwrap();
+        }
+        store
+            .atomic_write_json(
+                "issues/3/sync-meta.json",
+                &serde_json::json!({"updated_at": "2025-06-01T00:00:00Z"}),
+            )
+            .unwrap();
+        let mut api = FakeGithub {
+            responses: VecDeque::from(vec![
+                Value::Array(vec![]),
+                Value::Array(vec![closed_issue(4), closed_issue(3)]),
+                closed_issue(4),
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+            ]),
+            requests: 0,
+            endpoints: Vec::new(),
+        };
+        github("owner/repo", temp.path(), &mut api).unwrap();
+        assert!(api.endpoints[1].contains("state=closed&sort=created&direction=desc"));
+        assert_eq!(api.endpoints[2], "/repos/owner/repo/issues/4");
+        assert_eq!(api.endpoints.len(), 5);
+        assert!(store.exists("issues/4/sync-meta.json"));
+        let progress: GithubBackfill = store.read_json("github-backfill.json").unwrap().unwrap();
+        assert!(progress.finished_at.is_some());
+        assert_eq!(progress.completed, 2);
+        assert!(status(temp.path())
+            .unwrap()
+            .contains("history backfill complete (2 items, 0 failed)"));
+
+        // A finished backfill costs nothing on later runs.
+        let mut later = FakeGithub {
+            responses: VecDeque::from(vec![Value::Array(vec![])]),
+            requests: 0,
+            endpoints: Vec::new(),
+        };
+        github("owner/repo", temp.path(), &mut later).unwrap();
+        assert_eq!(later.endpoints.len(), 1);
+    }
+
+    struct BudgetGithub {
+        inner: FakeGithub,
+        remaining: u32,
+    }
+
+    impl GithubApi for BudgetGithub {
+        fn get(&mut self, endpoint: &str) -> Result<Value> {
+            self.inner.get(endpoint)
+        }
+        fn rate_limit(&self) -> RateLimit {
+            RateLimit {
+                limit: Some(60),
+                remaining: Some(self.remaining),
+                reset_epoch: None,
+            }
+        }
+        fn requests(&self) -> u64 {
+            self.inner.requests
+        }
+    }
+
+    #[test]
+    fn backfill_keeps_half_the_rate_limit_in_reserve() {
+        let temp = bootstrapped_cache();
+        let mut api = BudgetGithub {
+            inner: FakeGithub {
+                responses: VecDeque::from(vec![
+                    Value::Array(vec![]),
+                    Value::Array(vec![closed_issue(4)]),
+                ]),
+                requests: 0,
+                endpoints: Vec::new(),
+            },
+            // Enough for a listing page above the reserve of 30, not a bundle.
+            remaining: 31,
+        };
+        github("owner/repo", temp.path(), &mut api).unwrap();
+        assert_eq!(api.inner.endpoints.len(), 2);
+        let store = Store::open_existing(temp.path().to_owned()).unwrap();
+        let progress: GithubBackfill = store.read_json("github-backfill.json").unwrap().unwrap();
+        assert_eq!(progress.pending.len(), 1);
+        assert_eq!(progress.next_page, 2);
+        assert!(progress.finished_at.is_none());
+
+        api.remaining = 30;
+        api.inner.responses = VecDeque::from(vec![Value::Array(vec![])]);
+        api.inner.endpoints.clear();
+        github("owner/repo", temp.path(), &mut api).unwrap();
+        assert_eq!(api.inner.endpoints.len(), 1);
+        assert!(status(temp.path())
+            .unwrap()
+            .contains("history backfill in progress (0 items, 0 failed)"));
+    }
+
+    #[test]
+    fn backfill_failure_skips_item_without_failing_the_sync() {
+        let temp = bootstrapped_cache();
+        let mut api = FakeGithub {
+            responses: VecDeque::from(vec![
+                Value::Array(vec![]),
+                Value::Array(vec![closed_issue(4), closed_issue(3)]),
+                // The detail request for #4 fails: no response is scripted.
+            ]),
+            requests: 0,
+            endpoints: Vec::new(),
+        };
+        github("owner/repo", temp.path(), &mut api).unwrap();
+        let store = Store::open_existing(temp.path().to_owned()).unwrap();
+        let manifest: Manifest = store.read_json("manifest.json").unwrap().unwrap();
+        assert_eq!(manifest.state, SyncState::Complete);
+        let progress: GithubBackfill = store.read_json("github-backfill.json").unwrap().unwrap();
+        assert_eq!(progress.failed, BTreeSet::from([4]));
+        assert_eq!(progress.pending.len(), 1);
+
+        let mut resumed = FakeGithub {
+            responses: VecDeque::from(vec![
+                Value::Array(vec![]),
+                closed_issue(3),
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+            ]),
+            requests: 0,
+            endpoints: Vec::new(),
+        };
+        github("owner/repo", temp.path(), &mut resumed).unwrap();
+        assert_eq!(resumed.endpoints[1], "/repos/owner/repo/issues/3");
+        assert!(status(temp.path())
+            .unwrap()
+            .contains("history backfill complete (1 items, 1 failed)"));
     }
 
     struct RateScript {
