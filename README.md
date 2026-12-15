@@ -6,7 +6,11 @@ anonymous unless `GITHUB_TOKEN` is set: a non-empty `GITHUB_TOKEN` is sent as a
 bearer token to `api.github.com` only (redirects and proxies are refused),
 raising the rate limit from 60 to 5,000 requests per hour. A fine-grained token
 with read-only access to public repositories and no permissions is enough for
-public repositories.
+public repositories. For private repositories it needs read-only Issues and
+Pull requests (Metadata is implied). Fine-grained tokens cannot
+read check runs: each pull request's `check-runs.json` is then the marker
+`{"unavailable": "forbidden"}`, and the run still completes. A failed request
+reports GitHub's message and the permissions it would accept.
 Private GitLab access is performed by the immutable Nix-provided `glab api`
 executable using the user's existing login.
 

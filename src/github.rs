@@ -176,6 +176,7 @@ impl GithubClient {
             return Err(Failure::Permanent(Error::RateLimited(0)));
         }
         if !status.is_success() {
+            let retry_after = response.headers().contains_key("retry-after");
             let accepted = response
                 .headers()
                 .get("x-accepted-github-permissions")
@@ -184,11 +185,14 @@ impl GithubClient {
             let mut body = Vec::new();
             // The body only adds detail to the error: a read failure leaves it out.
             let _ = response.take(MAX_ERROR_BODY).read_to_end(&mut body);
-            let error = Error::Remote(describe_failure(
-                status.as_u16(),
-                accepted.as_deref(),
-                &body,
-            ));
+            let description = describe_failure(status.as_u16(), accepted.as_deref(), &body);
+            let error = if status == StatusCode::FORBIDDEN
+                && !is_secondary_rate_limit(retry_after, &description)
+            {
+                Error::RemoteForbidden(description)
+            } else {
+                Error::Remote(description)
+            };
             return Err(if status.is_server_error() {
                 Failure::Transient(error)
             } else {
@@ -245,6 +249,12 @@ fn describe_failure(status: u16, accepted_permissions: Option<&str>, body: &[u8]
         description.push(')');
     }
     description
+}
+
+/// Whether a 403 is GitHub's secondary rate limit, which is temporary and
+/// says nothing about the token's permissions.
+fn is_secondary_rate_limit(retry_after: bool, description: &str) -> bool {
+    retry_after || description.to_ascii_lowercase().contains("rate limit")
 }
 
 impl GithubApi for GithubClient {
@@ -393,6 +403,19 @@ mod tests {
         assert!(!description.chars().any(char::is_control));
         assert!(description.starts_with("GitHub returned HTTP 403: line1 line2 [31m"));
         assert!(description.len() <= "GitHub returned HTTP 403: ".len() + MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn secondary_rate_limit_is_not_a_permission_failure() {
+        assert!(is_secondary_rate_limit(true, "GitHub returned HTTP 403"));
+        assert!(is_secondary_rate_limit(
+            false,
+            "GitHub returned HTTP 403: You have exceeded a secondary rate limit."
+        ));
+        assert!(!is_secondary_rate_limit(
+            false,
+            "GitHub returned HTTP 403: Resource not accessible by personal access token"
+        ));
     }
 
     #[test]

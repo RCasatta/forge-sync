@@ -157,6 +157,12 @@ GitHub `kind` values are `issue` and `pull`. GitHub Discussions are absent
 because they require authenticated GraphQL; this is recorded in
 `unsupported_resources`.
 
+`check-runs.json` is normally an array of check runs. When GitHub refuses
+them with HTTP 403, as it does for fine-grained personal access tokens, which
+have no permission for check runs, it is the marker
+`{"unavailable": "forbidden"}` instead, and `unsupported_resources` says so.
+The marker stays until the pull request changes and its bundle is refreshed.
+
 ## GitLab layout
 
 Additional top-level files:

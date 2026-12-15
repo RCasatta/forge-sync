@@ -165,6 +165,39 @@ fn github_checks<A: GithubApi>(
     Ok(Value::Array(checks))
 }
 
+/// Recorded in `unsupported_resources` when the token may not read check
+/// runs. Fine-grained personal access tokens have no permission for them.
+const CHECKS_FORBIDDEN: &str =
+    "GitHub check runs are not readable with this token (HTTP 403) and are not synchronized";
+
+fn checks_forbidden(manifest: &Manifest) -> bool {
+    manifest
+        .unsupported_resources
+        .iter()
+        .any(|resource| resource == CHECKS_FORBIDDEN)
+}
+
+fn checks_unavailable() -> Value {
+    serde_json::json!({"unavailable": "forbidden"})
+}
+
+/// Turns a 403 for check runs into an explicit marker and records it once in
+/// the manifest, so the rest of the run skips the request. Check runs are
+/// optional detail; other failures stay fatal.
+fn github_checks_result(result: Result<Value>, manifest: &mut Manifest) -> Result<Value> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(Error::RemoteForbidden(reason)) => {
+            eprintln!("forge-sync: github: skipping check runs: {reason}");
+            manifest
+                .unsupported_resources
+                .push(CHECKS_FORBIDDEN.to_owned());
+            Ok(checks_unavailable())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct GithubBootstrap {
     schema_version: u32,
@@ -344,14 +377,19 @@ fn github_refresh_item<A: GithubApi>(
         .ok_or_else(|| Error::Json {
             context: "GitHub pull request head SHA".to_owned(),
         })?;
-    let checks = github_checks(
-        api,
-        &format!(
-            "/repos/{repo}/commits/{}/check-runs",
-            encode_path_segment(sha)
-        ),
-        manifest,
-    )?;
+    let checks = if checks_forbidden(manifest) {
+        checks_unavailable()
+    } else {
+        let result = github_checks(
+            api,
+            &format!(
+                "/repos/{repo}/commits/{}/check-runs",
+                encode_path_segment(sha)
+            ),
+            manifest,
+        );
+        github_checks_result(result, manifest)?
+    };
     store.atomic_write_json(format!("{base}/check-runs.json"), &checks)?;
     store.atomic_write_json(
         format!("{base}/sync-meta.json"),
@@ -1329,6 +1367,83 @@ mod tests {
             1
         );
         assert!(status(temp.path()).unwrap().contains("complete"));
+    }
+
+    /// Answers like `FakeGithub`, but refuses check-run requests with a 403.
+    struct NoChecksGithub {
+        inner: FakeGithub,
+    }
+    impl GithubApi for NoChecksGithub {
+        fn get(&mut self, endpoint: &str) -> Result<Value> {
+            if endpoint.contains("/check-runs") {
+                self.inner.requests += 1;
+                self.inner.endpoints.push(endpoint.to_owned());
+                return Err(Error::RemoteForbidden("HTTP 403".to_owned()));
+            }
+            self.inner.get(endpoint)
+        }
+        fn rate_limit(&self) -> RateLimit {
+            self.inner.rate_limit()
+        }
+        fn requests(&self) -> u64 {
+            self.inner.requests
+        }
+    }
+
+    #[test]
+    fn forbidden_check_runs_are_marked_and_asked_once() {
+        let pull = |n: u64| serde_json::json!({"id": n, "number": n, "title":"p", "state":"open", "updated_at":"2025-01-01T00:00:00Z", "pull_request":{}});
+        let detail = |n: u64| serde_json::json!({"number":n,"title":"p","state":"open","head":{"sha":"abc"}});
+        let mut responses = vec![Value::Array(vec![pull(1), pull(2)])];
+        for n in [1, 2] {
+            responses.push(detail(n));
+            responses.extend(std::iter::repeat_n(Value::Array(vec![]), 5));
+        }
+        responses.push(Value::Array(vec![]));
+        let temp = private_tempdir();
+        let mut api = NoChecksGithub {
+            inner: FakeGithub {
+                responses: VecDeque::from(responses),
+                requests: 0,
+                endpoints: Vec::new(),
+            },
+        };
+        github("owner/repo", temp.path(), &mut api).unwrap();
+        let checks_requests = api
+            .inner
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.contains("/check-runs"))
+            .count();
+        assert_eq!(checks_requests, 1);
+        let store = Store::open_existing(temp.path().to_owned()).unwrap();
+        for n in [1, 2] {
+            let checks: Value = store
+                .read_json(format!("pulls/{n}/check-runs.json"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(checks, serde_json::json!({"unavailable": "forbidden"}));
+        }
+        let manifest: Manifest = store.read_json("manifest.json").unwrap().unwrap();
+        assert_eq!(manifest.state, SyncState::Complete);
+        assert_eq!(
+            manifest
+                .unsupported_resources
+                .iter()
+                .filter(|resource| *resource == CHECKS_FORBIDDEN)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn other_check_run_failures_stay_fatal() {
+        let mut manifest = Manifest::started("github", "owner/repo", None, Utc::now());
+        assert!(matches!(
+            github_checks_result(Err(Error::Remote("HTTP 500".to_owned())), &mut manifest),
+            Err(Error::Remote(_))
+        ));
+        assert!(!checks_forbidden(&manifest));
     }
 
     #[test]

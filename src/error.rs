@@ -20,6 +20,10 @@ pub enum Error {
     Remote(String),
     #[error("remote resource was not found")]
     RemoteNotFound,
+    /// HTTP 403 that is not a rate limit: the token lacks a permission or an
+    /// organization policy refuses it.
+    #[error("remote request failed: {0}")]
+    RemoteForbidden(String),
     #[error("GitHub rate limit is too low to continue safely (remaining: {0})")]
     RateLimited(u32),
     #[error("cache is inconsistent: {0}")]
